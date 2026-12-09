@@ -19,6 +19,8 @@ Desktop training application for the TRACKR HEART RATE chest strap.
 * Every session is saved as CSV + a session report PNG (athlete details,
   date/time, summary, HR chart, time-in-zone %) in ./trackr_sessions
 * Save Config button: settings are stored and loaded automatically at startup
+* The athlete is entered by birth date (YYYY-MM-DD, DD/MM/YYYY or a Buddhist-era
+  year); age is calculated automatically on the day of each session
 
 Install
 -------
@@ -30,7 +32,7 @@ Run
 ---
     python trackr_hr.py                         # open the app
     python trackr_hr.py --source sim            # start with the simulator selected
-    python trackr_hr.py --minutes 60 --age 35 --rest-hr 55
+    python trackr_hr.py --minutes 60 --birth-date 1990-05-17 --rest-hr 55
     python trackr_hr.py --config coach_athlete2.json   # use another config file
 
 Command-line options override the saved config for that run only.
@@ -53,7 +55,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from typing import AsyncIterator, Callable, Deque, List, Optional
 
 import tkinter as tk
@@ -701,9 +703,40 @@ matplotlib.rcParams["font.family"] = [f for f in _FONT_CANDIDATES if f in _insta
 # Config file (saved with the Save Config button, loaded at startup)
 # --------------------------------------------------------------------------
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".trackr_hr", "config.json")
+AGE_MIN, AGE_MAX = 10, 100
+DEFAULT_AGE = 30
+
+
+def parse_birth_date(text: Optional[str]) -> Optional[date]:
+    """Birth date from YYYY-MM-DD, YYYY/MM/DD, DD/MM/YYYY or DD-MM-YYYY. A year above 2400 is
+    taken as a Buddhist-era year (BE - 543). Blank gives None; anything else invalid raises ValueError."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", s)
+    if m:
+        y, mo, d = (int(g) for g in m.groups())
+    else:
+        m = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", s)
+        if not m:
+            raise ValueError("use YYYY-MM-DD")
+        d, mo, y = (int(g) for g in m.groups())
+    if y > 2400:
+        y -= 543
+    return date(y, mo, d)                      # ValueError for an impossible date
+
+
+def age_on(birth: date, on: Optional[date] = None) -> int:
+    """Completed years on the given day (today by default)."""
+    on = on or date.today()
+    return on.year - birth.year - ((on.month, on.day) < (birth.month, birth.day))
+
+
 DEFAULT_CONFIG = {
     "name": "", "source": "ble", "device": "", "device_address": "", "ant_id": 0,
-    "age": 30, "rest_hr": 60, "max_hr": None, "weight": 70.0, "sex": "m",
+    "birth_date": "",          # YYYY-MM-DD; age is calculated from it
+    "age": DEFAULT_AGE,        # used only when no birth date is set; also saved for other tools
+    "rest_hr": 60, "max_hr": None, "weight": 70.0, "sex": "m",
     "minutes": DEFAULT_MINUTES, "alert_hr": None,
     "panel_width": 300,        # settings panel width in pixels (drag the divider, then Save Config)
     "auto_connect": True,      # connect to the saved Bluetooth strap when the app starts
@@ -733,7 +766,16 @@ def load_config(path: str) -> tuple[dict, str]:
     except (TypeError, ValueError):
         cfg["panel_width"] = DEFAULT_CONFIG["panel_width"]
     cfg["auto_connect"] = bool(cfg["auto_connect"])
-    return cfg, f"Loaded saved config from {path}"
+    msg = f"Loaded saved config from {path}"
+    try:
+        b = parse_birth_date(cfg["birth_date"] if isinstance(cfg["birth_date"], str) else "")
+        if b is not None and not AGE_MIN <= age_on(b) <= AGE_MAX:
+            raise ValueError("age out of range")
+        cfg["birth_date"] = b.isoformat() if b else ""
+    except ValueError:
+        cfg["birth_date"] = ""
+        msg += " (the saved birth date is not valid and was ignored)"
+    return cfg, msg
 
 
 def write_config(path: str, cfg: dict) -> None:
@@ -807,10 +849,14 @@ class TrackrApp(tk.Tk):
         self.config_path = args.config or CONFIG_PATH
         cfg, cfg_msg = load_config(self.config_path)
         # command-line options override the saved config for this run
-        for key in ("name", "source", "ant_id", "age", "rest_hr", "max_hr", "weight", "sex",
+        for key in ("name", "source", "ant_id", "birth_date", "rest_hr", "max_hr", "weight", "sex",
                     "minutes", "alert_hr"):
             if getattr(args, key, None) is not None:
                 cfg[key] = getattr(args, key)
+        if args.age is not None:                   # legacy option: a plain age instead of a birth date
+            cfg["age"] = args.age
+            if args.birth_date is None:
+                cfg["birth_date"] = ""
         if args.address:
             cfg["device"] = cfg["device_address"] = args.address
         self.title("TRACKR HEART RATE - Training")
@@ -859,7 +905,8 @@ class TrackrApp(tk.Tk):
         self.v_source = tk.StringVar(value={v: k for k, v in SOURCES.items()}[cfg["source"]])
         self.v_device = tk.StringVar(value=txt(cfg["device"]))
         self.v_ant = tk.StringVar(value=txt(cfg["ant_id"]))
-        self.v_age = tk.StringVar(value=txt(cfg["age"]))
+        self.v_birth = tk.StringVar(value=txt(cfg["birth_date"]))
+        self.legacy_age = cfg["age"]               # only used while no birth date is entered
         self.v_rest = tk.StringVar(value=txt(cfg["rest_hr"]))
         self.v_max = tk.StringVar(value=txt(cfg["max_hr"]))
         self.v_weight = tk.StringVar(value=txt(cfg["weight"]))
@@ -873,7 +920,7 @@ class TrackrApp(tk.Tk):
         self._setup_chart()
         self._set_buttons()
 
-        for v in (self.v_age, self.v_rest, self.v_max):
+        for v in (self.v_birth, self.v_rest, self.v_max):
             v.trace_add("write", lambda *_: self._apply_athlete(preview=True))
         self.v_minutes.trace_add("write", lambda *_: self._on_minutes_changed())
         self.v_source.trace_add("write", lambda *_: self._on_source_changed())
@@ -1045,13 +1092,14 @@ class TrackrApp(tk.Tk):
 
         f = self._section(left, "Athlete")
         self.lockable.append(self._row(f, 0, "Name", ttk.Entry(f, textvariable=self.v_name, width=16)))
-        for r, (lbl, var, lo, hi) in enumerate((("Age", self.v_age, 10, 100),
-                                                 ("Resting HR", self.v_rest, 30, 120)), start=1):
-            sp = ttk.Spinbox(f, from_=lo, to=hi, textvariable=var, width=8)
-            self.lockable.append(self._row(f, r, lbl, sp))
-        self.lockable.append(self._row(f, 3, "Max HR (blank=auto)", ttk.Entry(f, textvariable=self.v_max, width=8)))
-        self.lockable.append(self._row(f, 4, "Weight (kg)", ttk.Entry(f, textvariable=self.v_weight, width=8)))
-        self.lockable.append(self._row(f, 5, "Sex", ttk.Combobox(f, textvariable=self.v_sex,
+        self.lockable.append(self._row(f, 1, "Birth date", ttk.Entry(f, textvariable=self.v_birth, width=12)))
+        self.age_lbl = tk.Label(f, text="", bg=PANEL, fg=MUTED, font=(FONT, 8), anchor="w")
+        self.age_lbl.grid(row=2, column=0, columnspan=2, sticky="w")
+        sp = ttk.Spinbox(f, from_=30, to=120, textvariable=self.v_rest, width=8)
+        self.lockable.append(self._row(f, 3, "Resting HR", sp))
+        self.lockable.append(self._row(f, 4, "Max HR (blank=auto)", ttk.Entry(f, textvariable=self.v_max, width=8)))
+        self.lockable.append(self._row(f, 5, "Weight (kg)", ttk.Entry(f, textvariable=self.v_weight, width=8)))
+        self.lockable.append(self._row(f, 6, "Sex", ttk.Combobox(f, textvariable=self.v_sex,
                                                                  values=["Male", "Female"],
                                                                  state="readonly", width=8)))
 
@@ -1177,9 +1225,35 @@ class TrackrApp(tk.Tk):
         except ValueError:
             return DEFAULT_MINUTES
 
-    def _apply_athlete(self, preview: bool = False) -> bool:
+    def _birth_date(self) -> Optional[date]:
+        """The entered birth date (None if blank). Raises ValueError if invalid or not plausible."""
+        b = parse_birth_date(self.v_birth.get())
+        if b is not None and not AGE_MIN <= age_on(b) <= AGE_MAX:
+            raise ValueError("age out of range")
+        return b
+
+    def _age(self) -> int:
+        """Age today from the birth date; without one, the plain age from the config / --age."""
+        b = self._birth_date()
+        if b is not None:
+            return age_on(b)
+        age = int(float(self.legacy_age))
+        if not AGE_MIN <= age <= AGE_MAX:
+            raise ValueError("age out of range")
+        return age
+
+    def _show_age(self) -> None:
         try:
-            age = self._int(self.v_age, 30, 10, 100)
+            age = self._age()
+            note = "" if self._birth_date() else " (no birth date set)"
+            self.age_lbl.config(text=f"Age {age}{note} · format YYYY-MM-DD", fg=MUTED)
+        except (ValueError, TypeError):
+            self.age_lbl.config(text="Birth date not valid · use YYYY-MM-DD (age 10-100)", fg=ACCENT)
+
+    def _apply_athlete(self, preview: bool = False) -> bool:
+        self._show_age()
+        try:
+            age = self._age()
             rest = self._int(self.v_rest, 60, 30, 120)
             mx = self._int(self.v_max, None, 120, 230)
             weight = float(self.v_weight.get() or 70)
@@ -1190,7 +1264,7 @@ class TrackrApp(tk.Tk):
         except ValueError:
             if not preview:
                 messagebox.showerror("Settings", "Please check the athlete settings "
-                                     "(age 10-100, resting HR 30-120, max HR 120-230, weight 30-250 kg; "
+                                     "(birth date YYYY-MM-DD giving an age of 10-100, resting HR 30-120, max HR 120-230, weight 30-250 kg; "
                                      "resting HR must be lower than max HR).")
             return False
         a = TrainingAnalytics(age, rest, mx, weight, self.v_sex.get() == "Male")
@@ -1647,7 +1721,7 @@ class TrackrApp(tk.Tk):
         cols = [0.0, 0.31, 0.43, 0.555, 0.695]
         widths = [0.30, 0.11, 0.115, 0.13, 0.305]
         rows = [
-            [("NAME", name), ("AGE", self.v_age.get() or "—"), ("SEX", sex), ("WEIGHT", weight),
+            [("NAME", name), ("AGE", str(a.age)), ("SEX", sex), ("WEIGHT", weight),
              ("DATE / TIME", when)],
             [("DURATION", fmt_time(self.accum)), ("AVG HR", f"{a.avg_hr:.0f} bpm"),
              ("PEAK HR", f"{a.peak_hr:.0f} bpm"), ("LOAD (TRIMP)", f"{a.trimp:.1f}"),
@@ -1726,10 +1800,12 @@ class TrackrApp(tk.Tk):
             minutes = float(self.v_minutes.get())
             if not 1 <= minutes <= 600:
                 raise ValueError
+            birth = self._birth_date()
+            age = self._age()
         except ValueError:
             messagebox.showerror("Save Config", "Please check the settings:\n"
-                                 "ANT+ ID 0-65535, HR alert 60-250 bpm (or blank), "
-                                 "training time 1-600 min.")
+                                 "birth date YYYY-MM-DD (age 10-100), ANT+ ID 0-65535, "
+                                 "HR alert 60-250 bpm (or blank), training time 1-600 min.")
             return
         dev = self.v_device.get().strip()
         cfg = {
@@ -1738,7 +1814,8 @@ class TrackrApp(tk.Tk):
             "device": dev,
             "device_address": self.scan_map.get(dev, dev),
             "ant_id": ant_id,
-            "age": self._int(self.v_age, 30, 10, 100),
+            "birth_date": birth.isoformat() if birth else "",
+            "age": age,                      # kept in step for tools that read only the age
             "rest_hr": self._int(self.v_rest, 60, 30, 120),
             "max_hr": self._int(self.v_max, None, 120, 230),
             "weight": float(self.v_weight.get() or 70),
@@ -1783,13 +1860,22 @@ def main() -> None:
     ap.add_argument("--ant-id", type=int, help="ANT+ device id (0 = any)")
     ap.add_argument("--minutes", type=float,
                     help="training time / chart display period in minutes (default 50)")
-    ap.add_argument("--age", type=int)
+    ap.add_argument("--birth-date", help="athlete's birth date, YYYY-MM-DD (age is calculated from it)")
+    ap.add_argument("--age", type=int, help="plain age, used only when there is no birth date")
     ap.add_argument("--rest-hr", type=int)
     ap.add_argument("--max-hr", type=int, help="override estimated max HR")
     ap.add_argument("--weight", type=float, help="kg")
     ap.add_argument("--sex", choices=["m", "f"])
     ap.add_argument("--alert-hr", type=int, help="alert when HR exceeds this value")
     args = ap.parse_args()
+    if args.birth_date is not None:
+        try:
+            b = parse_birth_date(args.birth_date)
+            if b is not None and not AGE_MIN <= age_on(b) <= AGE_MAX:
+                raise ValueError(f"age must be {AGE_MIN}-{AGE_MAX}")
+            args.birth_date = b.isoformat() if b else ""
+        except ValueError as exc:
+            ap.error(f"--birth-date: {exc}")
 
     if sys.platform.startswith("win"):
         try:

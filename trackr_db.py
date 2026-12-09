@@ -480,7 +480,15 @@ def app_config_profile(name: str, path: Optional[str] = None) -> Optional[Profil
         return None
     if not isinstance(cfg, dict) or (cfg.get("name") or "").strip().lower() != name.strip().lower():
         return None
-    return Profile(cfg.get("age"), cfg.get("sex"), cfg.get("weight"), cfg.get("rest_hr"), cfg.get("max_hr"))
+    age = cfg.get("age")
+    try:                                      # newer app versions store a birth date; age follows from it
+        b = date.fromisoformat(cfg["birth_date"]) if cfg.get("birth_date") else None
+        if b:
+            today = date.today()
+            age = today.year - b.year - ((today.month, today.day) < (b.month, b.day))
+    except (ValueError, TypeError):
+        pass
+    return Profile(age, cfg.get("sex"), cfg.get("weight"), cfg.get("rest_hr"), cfg.get("max_hr"))
 
 
 def get_athlete(con: sqlite3.Connection, name: str, create: bool = True) -> Optional[sqlite3.Row]:
