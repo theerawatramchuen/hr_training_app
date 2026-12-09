@@ -46,9 +46,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import csv
+import faulthandler
 import glob
 import json
+import logging
 import math
 import os
 import queue
@@ -56,6 +59,7 @@ import random
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -90,6 +94,8 @@ STAGE_Y = {"Awake": 3, "REM": 2, "Light": 1, "Deep": 0}
 QUALITY_HEX = {"Excellent": "#22c55e", "Good": "#84cc16", "Fair": "#f59e0b",
                "Poor": "#ef4444", "No sleep": MUTED}
 SLEEP_DIR = "trackr_sleep"
+JOURNAL_NAME = "_inprogress.jsonl"          # crash-safe record of the night in progress
+log = logging.getLogger("trackr_sleep")
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".trackr_sleep", "config.json")
 DEFAULT_CONFIG = {
     "name": "", "source": "ble", "device": "", "device_address": "", "ant_id": 0,
@@ -291,7 +297,8 @@ def classify_night(epochs: List[Epoch], rest_hr: float) -> Tuple[Optional[int], 
 # ==========================================================================
 # 3. Night metrics, Sleep Score and insights
 # ==========================================================================
-def sleep_score(tst, eff, deep_pct, rem_pct, latency, awakenings, waso, target_min) -> dict:
+def sleep_score(tst, eff, deep_pct, rem_pct, latency, awakenings, waso, target_min,
+                stages_reliable: bool = True) -> dict:
     ratio = tst / target_min if target_min else 0
     if ratio < 1:
         dur = 35 * clamp((ratio - 0.4) / 0.6, 0, 1)
@@ -305,7 +312,10 @@ def sleep_score(tst, eff, deep_pct, rem_pct, latency, awakenings, waso, target_m
         "Falling asleep": (5 * clamp((45 - latency) / 30, 0, 1), 5),
         "Continuity": (clamp(10 - 2 * max(0, awakenings - 1) - max(0, waso - 20) / 10, 0, 10), 10),
     }
-    total = int(round(sum(v for v, _ in comp.values())))
+    if not stages_reliable:                    # HR-only night: Deep/REM are too uncertain to score
+        comp.pop("Deep sleep")
+        comp.pop("REM sleep")
+    total = int(round(100.0 * sum(v for v, _ in comp.values()) / sum(mx for _, mx in comp.values())))
     return {"score": total, "components": {k: [round(v, 1), m] for k, (v, m) in comp.items()}}
 
 
@@ -349,7 +359,8 @@ def summarize(epochs: List[Epoch], rest_hr: float, target_h: float, start_ts: fl
         min_hr = None
     eff = 100.0 * tst / m["time_in_bed_min"] if m["time_in_bed_min"] else 0.0
     latency = onset * half
-    sc = sleep_score(tst, eff, pct(deep), pct(rem), latency, awakenings, waso, target_h * 60)
+    sc = sleep_score(tst, eff, pct(deep), pct(rem), latency, awakenings, waso, target_h * 60,
+                     stages_reliable=bool(rm_seq))
     m.update({
         "onset_ts": start_ts + onset * EPOCH_S, "wake_ts": start_ts + wake * EPOCH_S,
         "tst_min": tst, "efficiency_pct": round(eff, 1), "latency_min": latency,
@@ -387,12 +398,17 @@ def night_insights(m: dict, previous: Optional[List[dict]] = None) -> List[str]:
         out.append(f"Sleep efficiency was {m['efficiency_pct']:.0f}% (85%+ is considered good): "
                    f"{m['waso_min']:.0f} min awake after falling asleep"
                    f" in {m['awakenings']} awakening(s).")
-    if m["deep_pct"] < 10:
+    hrv_ok = m["avg_rmssd"] is not None
+    if not hrv_ok:
+        out.append("No HRV (beat-to-beat R-R) data was received, so stages were estimated from heart rate "
+                   "alone. Sleep timing, awakenings and HR are reliable; Deep/REM are rough and are left out "
+                   "of the score. Check the strap's R-R setting or try another strap/connection.")
+    if hrv_ok and m["deep_pct"] < 10:
         out.append(f"Deep sleep was low ({m['deep_pct']:.0f}% of the night; typical 13-23%). Alcohol, "
                    "late heavy meals, a warm room or hard training late in the evening can reduce it.")
-    elif m["deep_pct"] > 23:
+    elif hrv_ok and m["deep_pct"] > 23:
         out.append(f"Deep sleep was high ({m['deep_pct']:.0f}%), common after hard training or short sleep.")
-    if m["rem_pct"] < 15:
+    if hrv_ok and m["rem_pct"] < 15:
         out.append(f"REM sleep was low ({m['rem_pct']:.0f}%; typical 20-25%). It is concentrated in the "
                    "last hours of the night, so cutting the night short removes it first.")
     if m["hr_dip_pct"] is not None:
@@ -435,9 +451,59 @@ def format_night_text(m: dict, insights: List[str]) -> str:
 # ==========================================================================
 # 4. Night recorder (no GUI - used by the app, the demo and the tests)
 # ==========================================================================
+class Journal:
+    """Append-only, crash-safe record of the night in progress: one flushed + fsync'd line per epoch.
+    If the app, the terminal or Windows dies, at most the last 30 seconds are lost."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.fh = None
+        self.failed = False
+
+    def begin(self, meta: dict) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        self.fh = open(self.path, "w", encoding="utf-8")
+        self._write({"type": "meta", **meta})
+
+    def resume(self) -> None:
+        self.fh = open(self.path, "a", encoding="utf-8")
+
+    def _write(self, obj: dict) -> None:
+        if self.fh is None or self.failed:
+            return
+        try:
+            self.fh.write(json.dumps(obj, separators=(",", ":")) + "\n")
+            self.fh.flush()
+            os.fsync(self.fh.fileno())
+        except (OSError, ValueError) as exc:
+            self.failed = True
+            log.error("Journal write failed: %s", exc)
+
+    def add_epoch(self, e: "Epoch") -> None:
+        r = lambda v, n: None if v is None else round(v, n)
+        self._write({"type": "e", "i": e.idx, "hr": r(e.hr, 2), "sd": r(e.hr_sd, 2), "rm": r(e.rmssd, 1)})
+
+    def close(self) -> None:
+        if self.fh:
+            try:
+                self.fh.close()
+            except OSError:
+                pass
+            self.fh = None
+
+    def delete(self) -> None:
+        self.close()
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+
 class NightRecorder:
-    def __init__(self, rest_hr: float, target_h: float):
+    def __init__(self, rest_hr: float, target_h: float, journal: Optional[Journal] = None,
+                 athlete: Optional[dict] = None):
         self.rest_hr, self.target_h = rest_hr, target_h
+        self.journal, self.athlete = journal, athlete or {}
         self.builder: Optional[EpochBuilder] = None
         self.t0: Optional[float] = None
         self.last_ts = 0.0
@@ -458,9 +524,15 @@ class NightRecorder:
         if self.builder is None:
             self.t0 = raw.timestamp
             self.builder = EpochBuilder(self.t0)
+            if self.journal is not None and self.journal.fh is None:
+                self.journal.begin({"start_ts": self.t0, "started_wall": time.time(), "rest_hr": self.rest_hr,
+                                    "target_h": self.target_h, "athlete": self.athlete})
         self.last_ts = raw.timestamp
         closed = self.builder.add(raw.timestamp, hr, accepted, raw.contact)
         if closed:
+            if self.journal is not None:
+                for e in self.epochs[-closed:]:
+                    self.journal.add_epoch(e)
             self.onset, self.wake = classify_night(self.epochs, self.rest_hr)
             self.dirty = True
         return closed
@@ -476,18 +548,88 @@ class NightRecorder:
 
     def finish(self) -> dict:
         if self.builder:
+            before = len(self.epochs)
             self.builder.flush()
+            if self.journal is not None:
+                for e in self.epochs[before:]:
+                    self.journal.add_epoch(e)
         self.onset, self.wake = classify_night(self.epochs, self.rest_hr)
         self.metrics = summarize(self.epochs, self.rest_hr, self.target_h, self.t0 or time.time(),
                                  self.onset, self.wake)
         return self.metrics
 
 
+def read_journal(path: str) -> Optional[Tuple[dict, List[Epoch]]]:
+    """Rebuild an interrupted night from its journal (a half-written last line is ignored)."""
+    meta, rows = None, {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("type") == "meta" and meta is None:
+                    meta = o
+                elif o.get("type") == "e":
+                    rows[int(o["i"])] = o
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    if meta is None or not rows or "start_ts" not in meta:
+        return None
+    eps = []
+    for i in range(max(rows) + 1):
+        o = rows.get(i)
+        eps.append(Epoch(i, o.get("hr"), o.get("sd"), o.get("rm")) if o else Epoch(i))
+    return meta, eps
+
+
+def recorder_from_journal(meta: dict, eps: List[Epoch], journal: Journal) -> NightRecorder:
+    rec = NightRecorder(meta.get("rest_hr", 60), meta.get("target_h", 8.0), journal, meta.get("athlete"))
+    rec.t0 = meta["start_ts"]
+    rec.builder = EpochBuilder(rec.t0)
+    rec.builder.epochs, rec.builder.cur = eps, len(eps)
+    rec.last_ts = rec.t0 + len(eps) * EPOCH_S
+    rec.onset, rec.wake = classify_night(eps, rec.rest_hr)
+    rec.dirty = True
+    return rec
+
+
+def finalize_night(rec: NightRecorder, data_dir: str, athlete: dict, stamp: datetime):
+    """Analyse + save a night. The journal is deleted only after the files are safely written.
+    Returns (metrics, insights, base_path, report_warning); raises OSError if the save fails."""
+    m = rec.finish()
+    previous = [n["metrics"] for n in load_nights(data_dir) if n["metrics"].get("slept")]
+    insights = night_insights(m, previous)
+    base = persist_night(data_dir, rec, athlete, stamp)
+    warn = None
+    try:
+        render_report(base + ".png", rec.epochs, m, athlete, insights)
+    except Exception as exc:
+        warn = str(exc)
+    if rec.journal is not None:
+        rec.journal.delete()
+    log.info("Night saved: %s (score %s, %s)", base, m["score"], m["quality"])
+    return m, insights, base, warn
+
+
+def keep_awake(on: bool) -> None:
+    """Windows: stop the PC from going to sleep while a night is being recorded."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED if on else ES_CONTINUOUS)
+    except Exception as exc:
+        log.warning("keep_awake failed: %s", exc)
+
+
 def record_samples(samples: Iterator[RawSample], rest_hr: float, target_h: float) -> NightRecorder:
     det, rec = HeartRateDetector(), NightRecorder(rest_hr, target_h)
     for raw in samples:
         hr, _conf, acc, _rej = det.process(raw)
-        rec.add(raw, hr, getattr(det, "last_clean", acc))     # HRV from real beats only
+        rec.add(raw, hr, acc)
     rec.finish()
     return rec
 
@@ -598,16 +740,12 @@ def persist_night(data_dir: str, rec: NightRecorder, athlete: dict, stamp: datet
     return base
 
 
-def load_nights(data_dir: str, name: Optional[str] = None) -> List[dict]:
-    """All saved nights, oldest first. With a name, only that athlete's nights (blank = everyone)."""
+def load_nights(data_dir: str) -> List[dict]:
     nights = []
-    who = (name or "").strip().lower()
     for path in glob.glob(os.path.join(data_dir, "night_*.json")):
         try:
             with open(path, encoding="utf-8") as fh:
                 d = json.load(fh)
-            if who and str((d.get("athlete") or {}).get("name", "")).strip().lower() != who:
-                continue
             if "metrics" in d and "epochs" in d:
                 d["_path"] = path
                 nights.append(d)
@@ -625,13 +763,6 @@ def _clock_h(ts: float, noon_wrap: bool = True) -> float:
     d = datetime.fromtimestamp(ts)
     h = d.hour + d.minute / 60.0
     return h + 24 if (noon_wrap and h < 12) else h
-
-
-def _wake_h(m: dict) -> float:
-    """Wake time as a continuous clock hour on the same scale as _clock_h(onset): onset plus the
-    time slept-through. Late wake times (around or after noon) therefore never jump across a
-    day boundary, so regularity and the trend chart agree."""
-    return _clock_h(m["onset_ts"]) + (m["wake_ts"] - m["onset_ts"]) / 3600.0
 
 
 def analyze_history(nights: List[dict], target_h: float) -> List[str]:
@@ -653,7 +784,7 @@ def analyze_history(nights: List[dict], target_h: float) -> List[str]:
                if debt > 0 else "No sleep debt over the last 7 nights. Target met.")
     if len(last7) >= 4:
         bed = float(np.std([_clock_h(m["onset_ts"]) for m in last7])) * 60
-        wk = float(np.std([_wake_h(m) for m in last7])) * 60
+        wk = float(np.std([_clock_h(m["wake_ts"]) for m in last7])) * 60
         verdict = ("very regular" if max(bed, wk) <= 30 else "fairly regular" if max(bed, wk) <= 60
                    else "irregular. A steady schedule improves sleep quality")
         out.append(f"Schedule: fall-asleep time varies ±{bed:.0f} min, wake time ±{wk:.0f} min ({verdict}).")
@@ -691,12 +822,23 @@ def _style(ax) -> None:
     ax.tick_params(colors=MUTED, labelsize=8.5)
 
 
+def hrv_missing(epochs: List[Epoch]) -> bool:
+    """True once >= 5 min of epochs exist and none carries an HRV value."""
+    return len(epochs) >= 10 and not any(e.rmssd is not None for e in epochs)
+
+
+def _time_axis(ax, n_epochs: int) -> None:
+    ax.xaxis_date()
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S" if n_epochs * EPOCH_S < 1200 else "%H:%M"))
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=3, maxticks=7))
+
+
 def _xs(start_ts: float, n: int, centre: bool = False) -> np.ndarray:
     base = mdates.date2num(datetime.fromtimestamp(start_ts))
     return base + (np.arange(n) + (0.5 if centre else 0)) * EPOCH_S / 86400.0
 
 
-def draw_hypnogram(ax, epochs: List[Epoch], start_ts: float) -> None:
+def draw_hypnogram(ax, epochs: List[Epoch], start_ts: float, hr_only: bool = False) -> None:
     ax.clear()
     _style(ax)
     ax.set_yticks(list(STAGE_Y.values()))
@@ -718,9 +860,9 @@ def draw_hypnogram(ax, epochs: List[Epoch], start_ts: float) -> None:
                                facecolors=STAGE_HEX[st], lw=0)
             i = j
         ax.set_xlim(xs[0], xs[-1])
-    ax.xaxis_date()
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
-    ax.set_title("Sleep stages (estimated)", color=FG, fontsize=9.5, loc="left")
+    _time_axis(ax, len(epochs))
+    ax.set_title("Sleep stages (estimated from heart rate only: Deep/REM low confidence)" if hr_only
+                 else "Sleep stages (estimated)", color=FG, fontsize=9.5, loc="left")
 
 
 def draw_hr_hrv(ax, ax2, epochs: List[Epoch], start_ts: float, rest_hr: float) -> None:
@@ -740,26 +882,29 @@ def draw_hr_hrv(ax, ax2, epochs: List[Epoch], start_ts: float, rest_hr: float) -
         if np.isfinite(hr).any():
             ax.plot(xs, hr, color=ACCENT, lw=1.4)
         if np.isfinite(rm).any():
-            k = 6                                              # 3-minute smoothing for readability
+            k = min(6, len(rm))                                # 3-min smoothing (kernel must not exceed data)
             sm = np.convolve(np.nan_to_num(rm, nan=np.nanmean(rm)), np.ones(k) / k, mode="same")
             sm[np.isnan(rm)] = np.nan
             ax2.plot(xs, sm, color="#38bdf8", lw=1.2, alpha=0.8)
         ax.set_xlim(xs[0], xs[-1] + EPOCH_S / 86400.0)
+    if hrv_missing(epochs):
+        ax2.set_yticks([])
+        ax2.set_ylabel("")
+        ax.text(0.99, 0.95, "HRV not available (no R-R data from strap)", transform=ax.transAxes,
+                color=MUTED, fontsize=8, ha="right", va="top")
     ax.axhline(rest_hr, color=MUTED, ls="--", lw=1)
     ax.text(0.005, rest_hr, " resting HR", transform=ax.get_yaxis_transform(), color=MUTED,
             fontsize=7.5, va="bottom")
     ax.set_ylabel("Heart rate (bpm)", color=ACCENT, fontsize=9)
     ax2.set_ylabel("HRV RMSSD (ms)", color="#38bdf8", fontsize=9)
-    ax.xaxis_date()
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+    _time_axis(ax, len(epochs))
 
 
 def _stage_bar(ax, m: dict) -> None:
     ax.set_axis_off()
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
-    ax.text(0, 1.02, "TIME IN STAGE  (bar = % of the time from falling asleep to waking, awake time included)",
-            color=MUTED, fontsize=9, fontweight="bold", va="bottom",
+    ax.text(0, 1.02, "TIME IN STAGE", color=MUTED, fontsize=9, fontweight="bold", va="bottom",
             transform=ax.transAxes)
     total = m["deep_min"] + m["rem_min"] + m["light_min"] + m["waso_min"]
     if total <= 0:
@@ -807,7 +952,7 @@ def render_report(path: str, epochs: List[Epoch], m: dict, athlete: dict, insigh
         hx.text(i * w + 0.012, 0.72, label, color=MUTED, fontsize=8, fontweight="bold", va="center")
         hx.text(i * w + 0.012, 0.35, value, color=col, fontsize=12.5, fontweight="bold", va="center")
 
-    draw_hypnogram(fig.add_subplot(gs[1]), epochs, m["start_ts"])
+    draw_hypnogram(fig.add_subplot(gs[1]), epochs, m["start_ts"], hr_only=hrv_missing(epochs))
     ax = fig.add_subplot(gs[2])
     draw_hr_hrv(ax, ax.twinx(), epochs, m["start_ts"], m["rest_hr"])
     ax.set_title("Heart rate and HRV through the night", color=FG, fontsize=9.5, loc="left")
@@ -860,7 +1005,7 @@ def draw_trends(fig: Figure, nights: List[dict], target_h: float) -> None:
     axs[2].set_title("Sleeping HR (red) and HRV (blue)", color=FG, fontsize=9, loc="left")
 
     bed = [_clock_h(m["onset_ts"]) for m in ms]
-    wake = [_wake_h(m) for m in ms]
+    wake = [_clock_h(m["wake_ts"], noon_wrap=False) + 24 for m in ms]
     axs[3].plot(x, bed, color="#c084fc", marker="o", ms=3, lw=1.4, label="Asleep")
     axs[3].plot(x, wake, color=STAGE_HEX["Awake"], marker="o", ms=3, lw=1.4, label="Awake")
     ticks = axs[3].get_yticks()
@@ -887,12 +1032,7 @@ def load_config(path: str) -> Tuple[dict, str]:
     cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
     if cfg["source"] not in SOURCES.values():
         cfg["source"] = "ble"
-    try:
-        cfg["panel_width"] = int(clamp(float(cfg.get("panel_width") or 300), 260, 600))
-    except (TypeError, ValueError):
-        cfg["panel_width"] = DEFAULT_CONFIG["panel_width"]
-    if not isinstance(cfg.get("data_dir"), str) or not cfg["data_dir"].strip():
-        cfg["data_dir"] = SLEEP_DIR
+    cfg["panel_width"] = int(clamp(cfg.get("panel_width") or 300, 260, 600))
     return cfg, f"Loaded saved config from {path}"
 
 
@@ -967,6 +1107,9 @@ class SleepApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
         self.after(1000, self._tick)
+        self.after(1200, self._check_recovery)
+        self._tick_n = 0
+        self.journal_warned = False
         if self._auto_connect_wanted():
             self.after(500, self._connect_sensor)
 
@@ -1159,7 +1302,20 @@ class SleepApp(tk.Tk):
 
     # ------------------------------------------------------------------ small helpers
     def _status(self, msg: str) -> None:
+        log.info("status: %s", msg)
         self.status_lbl.config(text=msg)
+
+    def report_callback_exception(self, exc, val, tb) -> None:
+        log.error("Tk callback error", exc_info=(exc, val, tb))
+        self.status_lbl.config(text=f"Error: {val}")
+
+    def _journal_path(self) -> str:
+        return os.path.join(self.data_dir, JOURNAL_NAME)
+
+    def _athlete(self, rest: float) -> dict:
+        src = SOURCES.get(self.v_source.get(), "ble")
+        return {"name": self.v_name.get().strip(), "age": self._int(self.v_age, 30, 10, 100),
+                "rest_hr": rest, "source": src}
 
     @staticmethod
     def _set_text(w: tk.Text, text: str) -> None:
@@ -1281,14 +1437,28 @@ class SleepApp(tk.Tk):
         if prof is None or self.state != "idle":
             return
         _age, rest, target = prof
+        if os.path.exists(self._journal_path()) and read_journal(self._journal_path()) is not None:
+            messagebox.showinfo("Unfinished recording", "An unfinished sleep recording is still waiting to be "
+                                "recovered. Restart the app to resume or save it first.")
+            return
+        rec = NightRecorder(rest, target, Journal(self._journal_path()), self._athlete(rest))
+        self._begin_session(rec)
+
+    def _begin_session(self, rec: NightRecorder, resumed: bool = False) -> None:
         if self.worker is None:
             self._connect_sensor()
-        self.rec = NightRecorder(rest, target)
+        if resumed:
+            rec.journal.resume()
+        self.rec = rec
         self.state = "running"
         self.battery_warned = False
+        self.journal_warned = False
         self._set_buttons()
+        keep_awake(True)
         self.state_lbl.config(text="☾ SLEEPING   00:00", fg="#c084fc")
-        self._status("Sleep recording started. Good night!")
+        log.info("Session %s (rest %s, target %s h)", "RESUMED" if resumed else "started", rec.rest_hr, rec.target_h)
+        self._status("Recording resumed after interruption." if resumed
+                     else "Sleep recording started. The night is saved continuously. Good night!")
         self._set_text(self.txt_tonight, "Recording… Sleep stages are estimated live after the first 10 minutes "
                        "and refined when you press Wake up.")
         self._redraw_live()
@@ -1303,39 +1473,84 @@ class SleepApp(tk.Tk):
             if ans is None:
                 return
             if ans is False:
+                if self.rec.journal is not None:
+                    self.rec.journal.delete()
                 self._end_session()
                 self._status("Recording discarded.")
                 return
         rec = self.rec
-        m = rec.finish()
-        history = [n["metrics"] for n in load_nights(self.data_dir, self.v_name.get())
-                   if n["metrics"].get("slept")]
-        silent_s = time.monotonic() - self.last_sample_mono if self.last_sample_mono else 0.0
-        insights = night_insights(m, history)
-        athlete = {"name": self.v_name.get().strip(), "age": self._int(self.v_age, 30, 10, 100),
-                   "rest_hr": rec.rest_hr}
+        log.info("Wake up pressed after %s", fmt_time(rec.elapsed))
+        self._save_and_show(rec, self._athlete(rec.rest_hr), datetime.now())
+        self._end_session(keep_charts=True)
+
+    def _save_and_show(self, rec: NightRecorder, athlete: dict, stamp: datetime) -> None:
         try:
-            base = persist_night(self.data_dir, rec, athlete, datetime.now())
+            m, insights, base, warn = finalize_night(rec, self.data_dir, athlete, stamp)
         except OSError as exc:
-            messagebox.showerror("Save", f"Could not save the night:\n{exc}")
-            base = None
-        if base:
-            try:
-                render_report(base + ".png", rec.epochs, m, athlete, insights)
-            except Exception as exc:
-                messagebox.showwarning("Report", f"The data was saved, but the report image failed:\n{exc}")
-            note = ""
-            if silent_s > 300:                          # the report ends at the last heart rate sample
-                note = (f"  ⚠ No heart rate data for the last {hm(silent_s / 60)} before Wake up; "
-                        "the night is analysed only up to the last data received.")
-            self._status(f"Night saved to {os.path.abspath(base)}.json" + note)
+            m = rec.metrics or rec.finish()
+            insights = night_insights(m, [])
+            messagebox.showerror("Save", f"Could not save the night:\n{exc}\n\nThe recording is kept in\n"
+                                 f"{os.path.abspath(self._journal_path())}\nand will be offered for recovery "
+                                 "at the next start.")
+        else:
+            if warn:
+                messagebox.showwarning("Report", f"The data was saved, but the report image failed:\n{warn}")
+            self._status(f"Night saved to {os.path.abspath(base)}.json")
+        self.rec = rec
         self._redraw_live(final=True)
         self._set_text(self.txt_tonight, format_night_text(m, insights))
-        self._end_session(keep_charts=True)
         self._refresh_history()
+
+    def _check_recovery(self) -> None:
+        """At startup: offer to resume / save a night that was interrupted (crash, closed terminal...)."""
+        path = self._journal_path()
+        if self.state != "idle" or not os.path.exists(path):
+            return
+        data = read_journal(path)
+        if data is None:                                         # empty / unreadable journal
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return
+        meta, eps = data
+        mins = len(eps) * EPOCH_S / 60
+        start = datetime.fromtimestamp(meta["start_ts"])
+        wall_start = meta.get("started_wall", meta["start_ts"])
+        ago_min = (time.time() - (wall_start + len(eps) * EPOCH_S)) / 60
+        athlete = meta.get("athlete") or {}
+        can_resume = 0 <= ago_min < 360 and athlete.get("source") != "sim"
+        log.warning("Unfinished recording found: %d epochs, last data %.0f min ago", len(eps), ago_min)
+        head = (f"A sleep recording that started {start:%a %d %b %H:%M} stopped unexpectedly after "
+                f"{hm(mins)} of data (last data {max(0, ago_min):.0f} min ago).\n\n")
+        if can_resume:
+            ans = messagebox.askyesnocancel("Unfinished sleep recording", head +
+                                            "Yes = RESUME: keep recording into the same night\n"
+                                            "No = SAVE it as it is\nCancel = decide later")
+            if ans is None:
+                return
+            resume = ans
+        else:
+            if not messagebox.askyesno("Unfinished sleep recording", head + "Save the recovered data as a night?"):
+                try:                                             # keep the data, but stop asking
+                    os.replace(path, os.path.join(self.data_dir, f"_unsaved_{start:%Y%m%d_%H%M%S}.jsonl"))
+                except OSError:
+                    pass
+                return
+            resume = False
+        rec = recorder_from_journal(meta, eps, Journal(path))
+        if resume:
+            self.v_rest.set(f"{rec.rest_hr:g}")
+            self.v_target.set(f"{rec.target_h:g}")
+            if athlete.get("name"):
+                self.v_name.set(athlete["name"])
+            self._begin_session(rec, resumed=True)
+        else:
+            self._save_and_show(rec, athlete, datetime.fromtimestamp(wall_start))
 
     def _end_session(self, keep_charts: bool = False) -> None:
         self.state = "idle"
+        keep_awake(False)
         self.state_lbl.config(text="READY", fg=FG)
         self._set_buttons()
         if not self._auto_connect_wanted():
@@ -1347,6 +1562,14 @@ class SleepApp(tk.Tk):
     # ------------------------------------------------------------------ queue / live display
     def _poll(self) -> None:
         try:
+            self._poll_once()
+        except Exception as exc:                                # keep the app alive whatever happens
+            self._status(f"Display error: {exc}")
+        finally:
+            self.after(100, self._poll)
+
+    def _poll_once(self) -> None:
+        try:
             for _ in range(600):
                 kind, payload = self.q.get_nowait()
                 if kind == "sample":
@@ -1355,14 +1578,10 @@ class SleepApp(tk.Tk):
                     self._status(payload)
                 elif kind == "scan":
                     self.scan_btn.config(state="normal" if self.state == "idle" else "disabled")
-                    if payload:                        # keep the remembered strap when nothing was found
-                        found = {f"{n} ({a})": a for n, a, _ in payload}
-                        for dev, addr in self.scan_map.items():
-                            if addr not in found.values():
-                                found.setdefault(dev, addr)
-                        self.scan_map = found
-                        self.dev_cb.config(values=list(self.scan_map))
-                        self.v_device.set(f"{payload[0][0]} ({payload[0][1]})")
+                    self.scan_map = {f"{n} ({a})": a for n, a, _ in payload}
+                    self.dev_cb.config(values=list(self.scan_map))
+                    if payload:
+                        self.v_device.set(next(iter(self.scan_map)))
                 elif kind == "disconnected":
                     if payload is self.worker:
                         self.worker = None
@@ -1374,7 +1593,6 @@ class SleepApp(tk.Tk):
             pass
         if self.state == "running" and self.rec and self.rec.dirty and time.monotonic() - self.last_redraw > 1.0:
             self._redraw_live()
-        self.after(100, self._poll)
 
     def _retry_connect(self) -> None:
         if self.state == "running" and self.worker is None:
@@ -1382,9 +1600,9 @@ class SleepApp(tk.Tk):
 
     def _on_sample(self, raw: RawSample) -> None:
         self.last_sample_mono = time.monotonic()
-        self._set_conn(True, raw.source)               # also clears a "No signal" label after a dropout
+        if not self.connected:
+            self._set_conn(True, raw.source)
         hr, conf, acc, _rej = self.detector.process(raw)
-        acc = getattr(self.detector, "last_clean", acc)   # beats without repaired (split) ones, for HRV
         for msg in self.detector.validator.pop_messages():
             self._status(msg)
         rmssd = self.detector.rmssd()
@@ -1450,13 +1668,22 @@ class SleepApp(tk.Tk):
         rec.dirty = False
         if rec.t0 is None:
             return
-        draw_hypnogram(self.ax_hyp, rec.epochs, rec.t0)
+        draw_hypnogram(self.ax_hyp, rec.epochs, rec.t0,
+                       hr_only=hrv_missing(rec.epochs))
         draw_hr_hrv(self.ax_hr, self.ax_rm, rec.epochs, rec.t0, rec.rest_hr)
         if final:
             self.ax_hyp.set_title("Sleep stages (final analysis)", color=FG, fontsize=9.5, loc="left")
         self.canvas.draw_idle()
 
     def _tick(self) -> None:
+        self._tick_n += 1
+        if self.state == "running" and self.rec:
+            if self._tick_n % 600 == 0:                          # every 10 min, for post-mortems
+                log.info("heartbeat: %s recorded, %d epochs, last sample %.0f s ago", fmt_time(self.rec.elapsed),
+                         len(self.rec.epochs), time.monotonic() - self.last_sample_mono)
+            if self.rec.journal is not None and self.rec.journal.failed and not self.journal_warned:
+                self.journal_warned = True
+                self._status("⚠ Could not write the safety record to disk. Check free space / folder permissions.")
         if self.state == "running" and self.rec:
             self.state_lbl.config(text=f"☾ SLEEPING   {fmt_time(self.rec.elapsed)}")
         if self.connected and time.monotonic() - self.last_sample_mono > 6:
@@ -1466,7 +1693,7 @@ class SleepApp(tk.Tk):
 
     # ------------------------------------------------------------------ history
     def _refresh_history(self) -> None:
-        nights = load_nights(self.data_dir, self.v_name.get())
+        nights = load_nights(self.data_dir)
         lim = {"Last 7 nights": 7, "Last 14 nights": 14, "Last 30 nights": 30}.get(self.v_range.get())
         self.hist_nights = nights[-lim:] if lim else nights
         self.tree.delete(*self.tree.get_children())
@@ -1542,6 +1769,7 @@ class SleepApp(tk.Tk):
         self.after(1800, lambda: self.btn_config.config(text="Save Config"))
 
     def _on_close(self) -> None:
+        log.info("Window closed by user (state=%s)", self.state)
         if self.state == "running":
             ans = messagebox.askyesnocancel("Quit", "A sleep recording is in progress.\nSave it before quitting?")
             if ans is None:
@@ -1557,6 +1785,45 @@ class SleepApp(tk.Tk):
 # ==========================================================================
 # Entry point
 # ==========================================================================
+_diag_refs: list = []
+
+
+def install_diagnostics(data_dir: str) -> None:
+    """Log file + crash dump + Windows console/logoff/shutdown events, to learn why a night was cut short."""
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        logging.basicConfig(filename=os.path.join(data_dir, "trackr_sleep.log"), level=logging.INFO,
+                            format="%(asctime)s %(levelname)s %(message)s")
+        fh = open(os.path.join(data_dir, "trackr_sleep_crash.log"), "a")
+        _diag_refs.append(fh)
+        faulthandler.enable(fh)
+    except OSError:
+        return
+
+    def hook(et, ev, tb):
+        log.critical("Unhandled exception", exc_info=(et, ev, tb))
+        sys.__excepthook__(et, ev, tb)
+    sys.excepthook = hook
+    threading.excepthook = lambda a: log.error("Thread %s died", a.thread.name if a.thread else "?",
+                                               exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+    atexit.register(lambda: log.info("Process exiting (normal interpreter shutdown)"))
+    log.info("=== TRACKR SLEEP started: pid %s, python %s (%s)", os.getpid(), sys.version.split()[0], sys.executable)
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            names = {0: "CTRL_C", 1: "CTRL_BREAK", 2: "CONSOLE WINDOW CLOSED", 5: "USER LOGOFF", 6: "SYSTEM SHUTDOWN"}
+            proto = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+
+            def handler(ev):
+                log.warning("Windows console event: %s (%s)", ev, names.get(ev, "?"))
+                return False                                     # let Windows carry on as usual
+            cb = proto(handler)
+            _diag_refs.append(cb)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(cb, True)
+        except Exception as exc:
+            log.warning("Console event logging unavailable: %s", exc)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="TRACKR SLEEP monitor. Options override the saved config for this run.")
     ap.add_argument("--config", help=f"config file (default {CONFIG_PATH})")
@@ -1569,6 +1836,7 @@ def main() -> None:
     ap.add_argument("--target-hours", type=float, help="nightly sleep target (default 8)")
     ap.add_argument("--sim-speed", type=float, help="simulator fast-forward factor (default 120)")
     ap.add_argument("--data-dir", help=f"folder for saved nights (default {SLEEP_DIR})")
+    ap.add_argument("--recover", action="store_true", help="save an interrupted night from its journal and exit")
     ap.add_argument("--history", action="store_true", help="print the trend analysis and exit")
     ap.add_argument("--demo-history", type=int, metavar="N", help="create N synthetic nights and exit")
     args = ap.parse_args()
@@ -1578,12 +1846,27 @@ def main() -> None:
     rest = args.rest_hr or cfg["rest_hr"]
     target = args.target_hours or cfg["target_hours"]
 
+    if args.recover:
+        path = os.path.join(data_dir, JOURNAL_NAME)
+        data = read_journal(path)
+        if data is None:
+            print(f"No unfinished recording found in {os.path.abspath(data_dir)}")
+            return
+        meta, eps = data
+        rec = recorder_from_journal(meta, eps, Journal(path))
+        m, ins, base, warn = finalize_night(rec, data_dir, meta.get("athlete") or {},
+                                            datetime.fromtimestamp(meta.get("started_wall", meta["start_ts"])))
+        print(f"Recovered {len(eps) * EPOCH_S / 3600:.1f} h of data -> {os.path.abspath(base)}.json")
+        print(format_night_text(m, ins))
+        return
+    if not (args.demo_history or args.history):
+        install_diagnostics(data_dir)
     if args.demo_history:
         print(f"Creating {args.demo_history} synthetic nights in {os.path.abspath(data_dir)} ...")
         generate_demo_history(args.demo_history, data_dir, rest, target, args.name or cfg["name"])
         return
     if args.history:
-        nights = load_nights(data_dir, args.name or cfg["name"])
+        nights = load_nights(data_dir)
         print(f"{len(nights)} night(s) in {os.path.abspath(data_dir)}\n")
         for n in nights:
             m = n["metrics"]
