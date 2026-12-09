@@ -4,7 +4,8 @@ A desktop training application for the **TRACKR HEART RATE** chest strap. An adv
 
 The app connects to the strap over **Bluetooth LE** or **ANT+**. It shows a live heart rate chart coloured by training zone, and records each session with Start, Pause, Resume and Stop controls.
 
-![TRACKR HEART RATE training app](trackr_app_screenshot.png)
+<img width="1322" height="872" alt="image" src="https://github.com/user-attachments/assets/b84c2828-30d4-4fc5-b85a-8f389f7f1cdc" />
+
 
 ---
 
