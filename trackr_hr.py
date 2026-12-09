@@ -249,9 +249,12 @@ class HeartRateDetector:
         self.validator = RRValidator()
         self._source_set = False
         self.last_rr: List[float] = []       # R-R as received (after unit correction)
+        self.last_clean: List[float] = []    # accepted R-R without repaired (split) beats, for HRV
+        self._clean: List[float] = []
 
     def _filter_rr(self, rr_list: List[float], device_hr: int = 0) -> tuple[List[float], int]:
         accepted, rejected = [], 0
+        self._clean = []
         for rr in rr_list:
             if not 270.0 <= rr <= 2000.0:
                 rejected += 1
@@ -265,6 +268,7 @@ class HeartRateDetector:
                 med = 60000.0 / device_hr
             else:
                 accepted.append(rr)
+                self._clean.append(rr)
                 self.rr_hist.append(rr)
                 self.quality_hist.append(1)
                 self.hrv_hist.append(rr)
@@ -283,6 +287,7 @@ class HeartRateDetector:
             else:
                 if abs(ratio - 1.0) <= self.tolerance:
                     accepted.append(rr)
+                    self._clean.append(rr)
                     self.rr_hist.append(rr)
                     self.quality_hist.append(1)
                     self.hrv_hist.append(rr)
@@ -345,6 +350,7 @@ class HeartRateDetector:
             self._source_set = True
         rr_ms = self.validator.feed(s.rr_ms, s.device_hr)
         self.last_rr = rr_ms
+        self.last_clean = []
         if not self.validator.use_rr:
             # strap HR path: already averaged by the strap, so no extra smoothing
             conf = 0.05 if s.contact is False else 0.95 if s.contact else 0.85
@@ -352,6 +358,7 @@ class HeartRateDetector:
                 self.x = float(s.device_hr)
             return (self.x or 0.0), conf, [], 0
         accepted, rejected = self._filter_rr(rr_ms, s.device_hr)
+        self.last_clean = self._clean
         conf = self._confidence(s.contact, bool(s.rr_ms))
         if self.rr_hist:
             rr_hr = 60000.0 / statistics.median(self.rr_hist)
@@ -491,6 +498,8 @@ async def ble_source(address: Optional[str], log: Log) -> AsyncIterator[RawSampl
     batt: Optional[int] = None
     ever_connected = False
     while True:                                    # auto-reconnect loop
+        while not q.empty():                       # drop packets left over from a previous link
+            q.get_nowait()
         try:
             async with BleakClient(address, timeout=15.0) as client:
                 ever_connected = True
@@ -508,6 +517,7 @@ async def ble_source(address: Optional[str], log: Log) -> AsyncIterator[RawSampl
                         continue
                     sample.battery = batt
                     yield sample
+            log("Bluetooth link closed. Reconnecting in 3 s...")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -620,13 +630,19 @@ class SensorWorker:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.task: Optional[asyncio.Task] = None
         self.thread = threading.Thread(target=self._run, daemon=True)
+        self._stop_requested = threading.Event()
 
     def start(self) -> None:
         self.thread.start()
 
     def stop(self) -> None:
-        if self.loop and self.task and not self.loop.is_closed():
-            self.loop.call_soon_threadsafe(self.task.cancel)
+        self._stop_requested.set()             # also honoured if the task is not created yet
+        loop, task = self.loop, self.task
+        if loop and task and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:               # loop closed in the meantime
+                pass
 
     def _log(self, msg: str) -> None:
         self.out.put(("status", msg))
@@ -635,6 +651,8 @@ class SensorWorker:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.task = self.loop.create_task(self._main())
+        if self._stop_requested.is_set():      # stop() arrived before the task existed
+            self.task.cancel()
         try:
             self.loop.run_until_complete(self.task)
         except asyncio.CancelledError:
@@ -805,6 +823,7 @@ class TrackrApp(tk.Tk):
         self.state = "idle"                 # idle | running | paused
         self.accum = 0.0                    # active seconds before the current run segment
         self.run_started = 0.0
+        self.run_started_wall = 0.0         # wall-clock time of the current run segment (sample time base)
         self.session_start: Optional[datetime] = None
         self.session_end: Optional[datetime] = None
         self.last_sample_mono = 0.0
@@ -1166,10 +1185,13 @@ class TrackrApp(tk.Tk):
             weight = float(self.v_weight.get() or 70)
             if not 30 <= weight <= 250:
                 raise ValueError
+            if rest >= (mx or round(208 - 0.7 * age)):      # heart rate reserve must be positive
+                raise ValueError
         except ValueError:
             if not preview:
                 messagebox.showerror("Settings", "Please check the athlete settings "
-                                     "(age 10-100, resting HR 30-120, max HR 120-230, weight 30-250 kg).")
+                                     "(age 10-100, resting HR 30-120, max HR 120-230, weight 30-250 kg; "
+                                     "resting HR must be lower than max HR).")
             return False
         a = TrainingAnalytics(age, rest, mx, weight, self.v_sex.get() == "Male")
         if not preview or self.state == "idle":
@@ -1324,6 +1346,7 @@ class TrackrApp(tk.Tk):
         self.t_min, self.hr_pts, self.z_pts, self.rows, self.pause_marks = [], [], [], [], []
         self.gap_marks = []
         self.accum, self.run_started = 0.0, time.monotonic()
+        self.run_started_wall = time.time()
         self.session_start = datetime.now()
         self.target_notified = False
         self.state = "running"
@@ -1354,6 +1377,7 @@ class TrackrApp(tk.Tk):
         if self.state != "paused":
             return
         self.run_started = time.monotonic()
+        self.run_started_wall = time.time()
         self.state = "running"
         self._set_buttons()
         self._status("Resumed.")
@@ -1421,9 +1445,12 @@ class TrackrApp(tk.Tk):
         for msg in self.detector.validator.pop_messages():
             self._status(msg)
 
-        if self.state == "running":
+        # Samples older than the current run segment (queued before Start / Resume) are not
+        # recorded. Elapsed time comes from the sample's own timestamp, not from when the
+        # window got round to processing it, so a UI stall cannot distort the CSV time base.
+        if self.state == "running" and raw.timestamp >= self.run_started_wall:
             self.analytics.update(raw.timestamp, hr, zone)
-            el = self._elapsed()
+            el = self.accum + (raw.timestamp - self.run_started_wall)
             if hr > 0:
                 if self.t_min and el / 60.0 - self.t_min[-1] >= GAP_MARK_MIN:
                     gap = (self.t_min[-1], el / 60.0)
@@ -1537,10 +1564,15 @@ class TrackrApp(tk.Tk):
     def _on_scan(self, hits: List[tuple[str, str, int]]) -> None:
         if self.state == "idle":
             self.scan_btn.config(state="normal")
-        self.scan_map = {f"{n} ({addr})": addr for n, addr, _ in hits}
+        if not hits:                       # keep the remembered strap when nothing was found
+            return
+        found = {f"{n} ({addr})": addr for n, addr, _ in hits}
+        for dev, addr in self.scan_map.items():     # keep the remembered strap selectable
+            if addr not in found.values():
+                found.setdefault(dev, addr)
+        self.scan_map = found
         self.dev_cb.config(values=list(self.scan_map))
-        if hits:
-            self.v_device.set(next(iter(self.scan_map)))
+        self.v_device.set(f"{hits[0][0]} ({hits[0][1]})")
 
     # ------------------------------------------------------------------ save
     def _save_and_summarize(self) -> None:

@@ -57,7 +57,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Iterable, List, Optional
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3          # 3: v_weekly groups by Monday-based week (views are rebuilt)
 DEFAULT_DB = "trackr.db"
 APP_CONFIG = os.path.join(os.path.expanduser("~"), ".trackr_hr", "config.json")
 
@@ -167,13 +167,14 @@ FROM sessions s LEFT JOIN athletes a ON a.id = s.athlete_id;
 
 CREATE VIEW IF NOT EXISTS v_weekly AS
 SELECT a.name AS athlete,
-       strftime('%Y-W%W', s.session_date) AS week,
+       date(s.session_date, '-6 days', 'weekday 1') AS week,   -- Monday of the week (safe across years)
        MIN(s.session_date) AS first_day,
        COUNT(*) AS sessions,
        ROUND(SUM(s.duration_s) / 60.0) AS minutes,
        ROUND(SUM(s.trimp), 1) AS trimp,
        ROUND(SUM(s.kcal)) AS kcal,
-       ROUND(SUM(s.avg_hr * s.duration_s) / SUM(s.duration_s)) AS avg_hr,
+       ROUND(SUM(s.avg_hr * s.duration_s) / NULLIF(SUM(CASE WHEN s.avg_hr IS NOT NULL THEN s.duration_s END), 0))
+           AS avg_hr,
        ROUND(MAX(s.max_hr_reached)) AS max_hr,
        ROUND(100.0 * SUM(s.z1_s + s.z2_s) / NULLIF(SUM(s.z1_s + s.z2_s + s.z3_s + s.z4_s + s.z5_s), 0))
            AS easy_pct,                -- Z1 + Z2 share (aim ~80 %)
@@ -425,20 +426,24 @@ def connect(path: str) -> sqlite3.Connection:
     ver = con.execute("PRAGMA user_version").fetchone()[0]
     if ver > SCHEMA_VERSION:
         sys.exit(f"{path} was created by a newer version of trackr_db.py (schema {ver}).")
-    upgrade = ver < 2 and con.execute(
+    existing = ver < SCHEMA_VERSION and con.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'").fetchone()
-    if upgrade:                               # schema 1 -> 2: HRR test columns
-        have = {r["name"] for r in con.execute("PRAGMA table_info(sessions)")}
-        for col, typ in (("hrr_peak_hr", "REAL"), ("hrr_valid", "INTEGER"), ("hrr_note", "TEXT")):
-            if col not in have:
-                con.execute(f"ALTER TABLE sessions ADD COLUMN {col} {typ}")
+    if existing:                              # older database: add columns, rebuild the views
+        if ver < 2:                           # schema 1 -> 2: HRR test columns
+            have = {r["name"] for r in con.execute("PRAGMA table_info(sessions)")}
+            for col, typ in (("hrr_peak_hr", "REAL"), ("hrr_valid", "INTEGER"), ("hrr_note", "TEXT")):
+                if col not in have:
+                    con.execute(f"ALTER TABLE sessions ADD COLUMN {col} {typ}")
         con.execute("DROP VIEW IF EXISTS v_sessions")
         con.execute("DROP VIEW IF EXISTS v_weekly")
     con.executescript(SCHEMA)
-    if upgrade:
-        done = refresh_hrr(con)
-        print(f"Database upgraded to schema {SCHEMA_VERSION}: heart rate recovery re-checked "
-              f"for {done} session(s).")
+    if existing:
+        if ver < 2:
+            done = refresh_hrr(con)
+            print(f"Database upgraded to schema {SCHEMA_VERSION}: heart rate recovery re-checked "
+                  f"for {done} session(s).")
+        else:
+            print(f"Database upgraded to schema {SCHEMA_VERSION}: weekly view rebuilt.")
     con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     con.commit()
     return con
@@ -465,8 +470,9 @@ def refresh_hrr(con: sqlite3.Connection) -> int:
     return done
 
 
-def app_config_profile(name: str, path: str = APP_CONFIG) -> Optional[Profile]:
+def app_config_profile(name: str, path: Optional[str] = None) -> Optional[Profile]:
     """Profile from the TRACKR app's saved config, if it belongs to this athlete."""
+    path = path or APP_CONFIG
     try:
         with open(path, encoding="utf-8") as fh:
             cfg = json.load(fh)
@@ -490,10 +496,22 @@ def athlete_profile(con: sqlite3.Connection, ath: sqlite3.Row) -> Profile:
     if not p.complete:                         # fill from the app's config if it is the same athlete
         cfg = app_config_profile(ath["name"])
         if cfg and cfg.complete:
-            set_profile(con, ath["id"], cfg)
-            print(f"  profile for {ath['name']} taken from the app's saved config: {cfg.describe()}")
-            p = cfg
+            # values already set in the database win; the app's config only fills what is missing
+            merged = Profile(*(own if own is not None else new for own, new in (
+                (p.age, cfg.age), (p.sex, cfg.sex), (p.weight_kg, cfg.weight_kg),
+                (p.rest_hr, cfg.rest_hr), (p.max_hr, cfg.max_hr))))
+            if profile_problem(merged) is None:
+                set_profile(con, ath["id"], merged)
+                print(f"  profile for {ath['name']} taken from the app's saved config: {merged.describe()}")
+                p = merged
     return p
+
+
+def profile_problem(p: Profile) -> Optional[str]:
+    """Why a profile cannot be used for heart rate reserve zones (None if fine)."""
+    if p.rest_hr is not None and (p.max_hr or p.age) and p.rest_hr >= p.effective_max:
+        return f"resting HR ({p.rest_hr}) must be lower than max HR ({p.effective_max})"
+    return None
 
 
 def set_profile(con: sqlite3.Connection, athlete_id: int, p: Profile) -> None:
@@ -555,6 +573,8 @@ def import_file(con: sqlite3.Connection, path: str, athlete_name: Optional[str],
             hr_source, corrected = "app", 0
             hr = [fnum(r["hr_filtered"]) for r in rows]
     elapsed = [fnum(r["elapsed_s"]) for r in rows]
+    if not any(h and h > 0 for h in hr):
+        return f"error  {name}: no valid heart rate values"
 
     # --- times
     def ts(r):
@@ -654,7 +674,7 @@ def find_csvs(paths: Iterable[str]) -> List[str]:
 
 
 def recalc(con: sqlite3.Connection, athlete: Optional[str]) -> None:
-    q = "SELECT s.id, s.source_file, a.id AS aid FROM sessions s JOIN athletes a ON a.id = s.athlete_id"
+    q = "SELECT s.id, s.source_file, s.notes, a.id AS aid FROM sessions s JOIN athletes a ON a.id = s.athlete_id"
     args: tuple = ()
     if athlete:
         q += " WHERE a.name = ?"
@@ -666,6 +686,10 @@ def recalc(con: sqlite3.Connection, athlete: Optional[str]) -> None:
         if not p.complete:
             print(f"  skip session {s['id']} ({ath['name']}): profile incomplete")
             continue
+        problem = profile_problem(p)
+        if problem:
+            print(f"  skip session {s['id']} ({ath['name']}): {problem}")
+            continue
         pts = con.execute("SELECT seq, elapsed_s, hr FROM samples WHERE session_id = ? ORDER BY seq",
                           (s["id"],)).fetchall()
         if not pts:
@@ -673,13 +697,17 @@ def recalc(con: sqlite3.Connection, athlete: Optional[str]) -> None:
             continue
         el, hr = [r["elapsed_s"] for r in pts], [r["hr"] for r in pts]
         m = compute_metrics(el, hr, p)
+        # the "run recalc" hint is obsolete once the profile has been applied
+        notes = " ".join(x for x in re.split(r"(?<=\.)\s+", s["notes"] or "")
+                         if x and not x.startswith("Zones/TRIMP/kcal are the app's original values")
+                         and not x.startswith("set the athlete profile and run recalc")) or None
         con.execute("""UPDATE sessions SET trimp=?, kcal=?, z1_s=?, z2_s=?, z3_s=?, z4_s=?, z5_s=?,
                        peak_elapsed_s=?, hrr60_bpm=?, hrr_peak_hr=?, hrr_valid=?, hrr_note=?,
                        profile_rest_hr=?, profile_max_hr=?, profile_age=?, profile_weight=?,
-                       profile_sex=?, metrics_source='profile' WHERE id=?""",
+                       profile_sex=?, metrics_source='profile', notes=? WHERE id=?""",
                     (m["trimp"], m["kcal"], *[m[f"z{i}_s"] for i in range(1, 6)],
                      m["peak_elapsed_s"], m["hrr60_bpm"], m["hrr_peak_hr"], m["hrr_valid"], m["hrr_note"],
-                     p.rest_hr, p.effective_max, p.age, p.weight_kg, p.sex, s["id"]))
+                     p.rest_hr, p.effective_max, p.age, p.weight_kg, p.sex, notes, s["id"]))
         con.executemany("UPDATE samples SET zone=? WHERE session_id=? AND seq=?",
                         ((zone_of(r["hr"], p) if r["hr"] else None, s["id"], r["seq"]) for r in pts))
         done += 1
@@ -794,16 +822,21 @@ def cmd_fitness(con, a) -> None:
 
 
 def cmd_athlete(con, a) -> None:
-    ath = get_athlete(con, a.name)
+    changes = [(f, v) for f, v in (("age", a.age), ("sex", a.sex), ("weight_kg", a.weight),
+                                   ("rest_hr", a.rest_hr), ("max_hr", a.max_hr)) if v is not None]
+    changed = bool(changes) or a.auto_max
+    ath = get_athlete(con, a.name, create=changed)      # only viewing: do not create the athlete
+    if ath is None:
+        print(f"{a.name}: no such athlete in the database.")
+        return
     p = Profile(ath["age"], ath["sex"], ath["weight_kg"], ath["rest_hr"], ath["max_hr"])
-    changed = False
-    for field, val in (("age", a.age), ("sex", a.sex), ("weight_kg", a.weight), ("rest_hr", a.rest_hr),
-                       ("max_hr", a.max_hr)):
-        if val is not None:
-            setattr(p, field, val)
-            changed = True
+    for field, val in changes:
+        setattr(p, field, val)
     if a.auto_max:
-        p.max_hr, changed = None, True
+        p.max_hr = None
+    problem = profile_problem(p) if changed else None
+    if problem:
+        sys.exit(f"Profile not saved: {problem}.")
     if changed:
         set_profile(con, ath["id"], p)
         print(f"Saved profile for {a.name}: {p.describe()}")
@@ -819,6 +852,7 @@ def cmd_remove(con, a) -> None:
 
 
 def main() -> None:
+    global APP_CONFIG
     ap = argparse.ArgumentParser(description="Combine TRACKR session CSV files into an SQLite database.")
     ap.add_argument("--db", default=DEFAULT_DB, help=f"database file (default {DEFAULT_DB})")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -848,10 +882,15 @@ def main() -> None:
     p.add_argument("--valid", action="store_true", help="show valid recovery tests only")
     p = sub.add_parser("fitness", help="fitness / fatigue / form (CTL / ATL / TSB) by day")
     p.add_argument("--athlete")
-    p.add_argument("--days", type=int, default=14)
+    p.add_argument("--days", type=int, default=14, help="number of days to show (at least 1)")
     p = sub.add_parser("remove", help="delete sessions by id")
     p.add_argument("ids", nargs="+", type=int)
+    ap.add_argument("--app-config", default=APP_CONFIG,
+                    help="TRACKR app config file to read athlete profiles from (default %(default)s)")
     a = ap.parse_args()
+    if a.cmd == "fitness" and a.days < 1:
+        ap.error("--days must be at least 1")
+    APP_CONFIG = a.app_config
 
     con = connect(a.db)
     try:
@@ -863,8 +902,8 @@ def main() -> None:
             for f in files:
                 try:
                     line = import_file(con, f, a.athlete, a.force, not a.no_samples)
-                except (OSError, UnicodeDecodeError, csv.Error) as exc:
-                    line = f"error  {os.path.basename(f)}: {exc}"
+                except Exception as exc:          # one bad file must not stop the whole import
+                    line = f"error  {os.path.basename(f)}: {type(exc).__name__}: {exc}"
                 counts[line.split()[0]] += 1
                 print(line)
                 con.commit()

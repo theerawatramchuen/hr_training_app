@@ -487,7 +487,7 @@ def record_samples(samples: Iterator[RawSample], rest_hr: float, target_h: float
     det, rec = HeartRateDetector(), NightRecorder(rest_hr, target_h)
     for raw in samples:
         hr, _conf, acc, _rej = det.process(raw)
-        rec.add(raw, hr, acc)
+        rec.add(raw, hr, getattr(det, "last_clean", acc))     # HRV from real beats only
     rec.finish()
     return rec
 
@@ -598,12 +598,16 @@ def persist_night(data_dir: str, rec: NightRecorder, athlete: dict, stamp: datet
     return base
 
 
-def load_nights(data_dir: str) -> List[dict]:
+def load_nights(data_dir: str, name: Optional[str] = None) -> List[dict]:
+    """All saved nights, oldest first. With a name, only that athlete's nights (blank = everyone)."""
     nights = []
+    who = (name or "").strip().lower()
     for path in glob.glob(os.path.join(data_dir, "night_*.json")):
         try:
             with open(path, encoding="utf-8") as fh:
                 d = json.load(fh)
+            if who and str((d.get("athlete") or {}).get("name", "")).strip().lower() != who:
+                continue
             if "metrics" in d and "epochs" in d:
                 d["_path"] = path
                 nights.append(d)
@@ -621,6 +625,13 @@ def _clock_h(ts: float, noon_wrap: bool = True) -> float:
     d = datetime.fromtimestamp(ts)
     h = d.hour + d.minute / 60.0
     return h + 24 if (noon_wrap and h < 12) else h
+
+
+def _wake_h(m: dict) -> float:
+    """Wake time as a continuous clock hour on the same scale as _clock_h(onset): onset plus the
+    time slept-through. Late wake times (around or after noon) therefore never jump across a
+    day boundary, so regularity and the trend chart agree."""
+    return _clock_h(m["onset_ts"]) + (m["wake_ts"] - m["onset_ts"]) / 3600.0
 
 
 def analyze_history(nights: List[dict], target_h: float) -> List[str]:
@@ -642,7 +653,7 @@ def analyze_history(nights: List[dict], target_h: float) -> List[str]:
                if debt > 0 else "No sleep debt over the last 7 nights. Target met.")
     if len(last7) >= 4:
         bed = float(np.std([_clock_h(m["onset_ts"]) for m in last7])) * 60
-        wk = float(np.std([_clock_h(m["wake_ts"]) for m in last7])) * 60
+        wk = float(np.std([_wake_h(m) for m in last7])) * 60
         verdict = ("very regular" if max(bed, wk) <= 30 else "fairly regular" if max(bed, wk) <= 60
                    else "irregular. A steady schedule improves sleep quality")
         out.append(f"Schedule: fall-asleep time varies ±{bed:.0f} min, wake time ±{wk:.0f} min ({verdict}).")
@@ -747,7 +758,8 @@ def _stage_bar(ax, m: dict) -> None:
     ax.set_axis_off()
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
-    ax.text(0, 1.02, "TIME IN STAGE", color=MUTED, fontsize=9, fontweight="bold", va="bottom",
+    ax.text(0, 1.02, "TIME IN STAGE  (bar = % of the time from falling asleep to waking, awake time included)",
+            color=MUTED, fontsize=9, fontweight="bold", va="bottom",
             transform=ax.transAxes)
     total = m["deep_min"] + m["rem_min"] + m["light_min"] + m["waso_min"]
     if total <= 0:
@@ -848,7 +860,7 @@ def draw_trends(fig: Figure, nights: List[dict], target_h: float) -> None:
     axs[2].set_title("Sleeping HR (red) and HRV (blue)", color=FG, fontsize=9, loc="left")
 
     bed = [_clock_h(m["onset_ts"]) for m in ms]
-    wake = [_clock_h(m["wake_ts"], noon_wrap=False) + 24 for m in ms]
+    wake = [_wake_h(m) for m in ms]
     axs[3].plot(x, bed, color="#c084fc", marker="o", ms=3, lw=1.4, label="Asleep")
     axs[3].plot(x, wake, color=STAGE_HEX["Awake"], marker="o", ms=3, lw=1.4, label="Awake")
     ticks = axs[3].get_yticks()
@@ -875,7 +887,12 @@ def load_config(path: str) -> Tuple[dict, str]:
     cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
     if cfg["source"] not in SOURCES.values():
         cfg["source"] = "ble"
-    cfg["panel_width"] = int(clamp(cfg.get("panel_width") or 300, 260, 600))
+    try:
+        cfg["panel_width"] = int(clamp(float(cfg.get("panel_width") or 300), 260, 600))
+    except (TypeError, ValueError):
+        cfg["panel_width"] = DEFAULT_CONFIG["panel_width"]
+    if not isinstance(cfg.get("data_dir"), str) or not cfg["data_dir"].strip():
+        cfg["data_dir"] = SLEEP_DIR
     return cfg, f"Loaded saved config from {path}"
 
 
@@ -1291,7 +1308,9 @@ class SleepApp(tk.Tk):
                 return
         rec = self.rec
         m = rec.finish()
-        history = [n["metrics"] for n in load_nights(self.data_dir) if n["metrics"].get("slept")]
+        history = [n["metrics"] for n in load_nights(self.data_dir, self.v_name.get())
+                   if n["metrics"].get("slept")]
+        silent_s = time.monotonic() - self.last_sample_mono if self.last_sample_mono else 0.0
         insights = night_insights(m, history)
         athlete = {"name": self.v_name.get().strip(), "age": self._int(self.v_age, 30, 10, 100),
                    "rest_hr": rec.rest_hr}
@@ -1305,7 +1324,11 @@ class SleepApp(tk.Tk):
                 render_report(base + ".png", rec.epochs, m, athlete, insights)
             except Exception as exc:
                 messagebox.showwarning("Report", f"The data was saved, but the report image failed:\n{exc}")
-            self._status(f"Night saved to {os.path.abspath(base)}.json")
+            note = ""
+            if silent_s > 300:                          # the report ends at the last heart rate sample
+                note = (f"  ⚠ No heart rate data for the last {hm(silent_s / 60)} before Wake up; "
+                        "the night is analysed only up to the last data received.")
+            self._status(f"Night saved to {os.path.abspath(base)}.json" + note)
         self._redraw_live(final=True)
         self._set_text(self.txt_tonight, format_night_text(m, insights))
         self._end_session(keep_charts=True)
@@ -1332,10 +1355,14 @@ class SleepApp(tk.Tk):
                     self._status(payload)
                 elif kind == "scan":
                     self.scan_btn.config(state="normal" if self.state == "idle" else "disabled")
-                    self.scan_map = {f"{n} ({a})": a for n, a, _ in payload}
-                    self.dev_cb.config(values=list(self.scan_map))
-                    if payload:
-                        self.v_device.set(next(iter(self.scan_map)))
+                    if payload:                        # keep the remembered strap when nothing was found
+                        found = {f"{n} ({a})": a for n, a, _ in payload}
+                        for dev, addr in self.scan_map.items():
+                            if addr not in found.values():
+                                found.setdefault(dev, addr)
+                        self.scan_map = found
+                        self.dev_cb.config(values=list(self.scan_map))
+                        self.v_device.set(f"{payload[0][0]} ({payload[0][1]})")
                 elif kind == "disconnected":
                     if payload is self.worker:
                         self.worker = None
@@ -1355,9 +1382,9 @@ class SleepApp(tk.Tk):
 
     def _on_sample(self, raw: RawSample) -> None:
         self.last_sample_mono = time.monotonic()
-        if not self.connected:
-            self._set_conn(True, raw.source)
+        self._set_conn(True, raw.source)               # also clears a "No signal" label after a dropout
         hr, conf, acc, _rej = self.detector.process(raw)
+        acc = getattr(self.detector, "last_clean", acc)   # beats without repaired (split) ones, for HRV
         for msg in self.detector.validator.pop_messages():
             self._status(msg)
         rmssd = self.detector.rmssd()
@@ -1439,7 +1466,7 @@ class SleepApp(tk.Tk):
 
     # ------------------------------------------------------------------ history
     def _refresh_history(self) -> None:
-        nights = load_nights(self.data_dir)
+        nights = load_nights(self.data_dir, self.v_name.get())
         lim = {"Last 7 nights": 7, "Last 14 nights": 14, "Last 30 nights": 30}.get(self.v_range.get())
         self.hist_nights = nights[-lim:] if lim else nights
         self.tree.delete(*self.tree.get_children())
@@ -1556,7 +1583,7 @@ def main() -> None:
         generate_demo_history(args.demo_history, data_dir, rest, target, args.name or cfg["name"])
         return
     if args.history:
-        nights = load_nights(data_dir)
+        nights = load_nights(data_dir, args.name or cfg["name"])
         print(f"{len(nights)} night(s) in {os.path.abspath(data_dir)}\n")
         for n in nights:
             m = n["metrics"]
