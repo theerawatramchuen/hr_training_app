@@ -1502,7 +1502,7 @@ matplotlib.rcParams["font.family"] = [f for f in _FONT_CANDIDATES if f in _insta
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".trackr_hr", "config.json")
 DEFAULT_CONFIG = {
     "name": "", "source": "ble", "device": "", "device_address": "", "ant_id": 0,
-    "age": 30, "rest_hr": 60, "max_hr": None, "weight": 70.0, "sex": "m",
+    "age": 30, "birth_date": "", "rest_hr": 60, "max_hr": None, "weight": 70.0, "sex": "m",
     "minutes": DEFAULT_MINUTES, "alert_hr": None,
     "panel_width": 300,        # settings panel width in pixels (drag the divider, then Save Config)
     "auto_connect": True,      # connect to the saved Bluetooth strap when the app starts
@@ -1510,6 +1510,21 @@ DEFAULT_CONFIG = {
     "auto_import": True,       # import each session into the database when it is stopped
 }
 PANEL_MIN, PANEL_MAX = 260, 600
+
+
+def parse_birth(text: str) -> Optional[date]:
+    """Birth date typed as YYYY-MM-DD (also accepts / or . separators). None if blank or invalid."""
+    t = (text or "").strip().replace("/", "-").replace(".", "-")
+    try:
+        b = date.fromisoformat(t)
+    except ValueError:
+        return None
+    return b if date(1900, 1, 1) <= b <= date.today() else None
+
+
+def age_on(b: date, today: Optional[date] = None) -> int:
+    today = today or date.today()
+    return today.year - b.year - ((today.month, today.day) < (b.month, b.day))
 
 
 def load_config(path: str) -> tuple[dict, str]:
@@ -1533,6 +1548,8 @@ def load_config(path: str) -> tuple[dict, str]:
         cfg["panel_width"] = min(PANEL_MAX, max(PANEL_MIN, int(cfg["panel_width"])))
     except (TypeError, ValueError):
         cfg["panel_width"] = DEFAULT_CONFIG["panel_width"]
+    b = parse_birth(str(cfg.get("birth_date") or ""))
+    cfg["birth_date"] = b.isoformat() if b else ""
     cfg["auto_connect"] = bool(cfg["auto_connect"])
     cfg["auto_import"] = bool(cfg["auto_import"])
     cfg["db_path"] = str(cfg["db_path"] or DEFAULT_DB)
@@ -1610,6 +1627,10 @@ class TrackrApp(tk.Tk):
         self.config_path = args.config or CONFIG_PATH
         cfg, cfg_msg = load_config(self.config_path)
         # command-line options override the saved config for this run
+        if getattr(args, "birth_date", None):
+            b = parse_birth(args.birth_date)
+            if b:
+                cfg["birth_date"] = b.isoformat()
         for key in ("name", "source", "ant_id", "age", "rest_hr", "max_hr", "weight", "sex",
                     "minutes", "alert_hr"):
             if getattr(args, key, None) is not None:
@@ -1664,6 +1685,7 @@ class TrackrApp(tk.Tk):
         self.v_device = tk.StringVar(value=txt(cfg["device"]))
         self.v_ant = tk.StringVar(value=txt(cfg["ant_id"]))
         self.v_age = tk.StringVar(value=txt(cfg["age"]))
+        self.v_birth = tk.StringVar(value=txt(cfg["birth_date"]))
         self.v_rest = tk.StringVar(value=txt(cfg["rest_hr"]))
         self.v_max = tk.StringVar(value=txt(cfg["max_hr"]))
         self.v_weight = tk.StringVar(value=txt(cfg["weight"]))
@@ -1679,8 +1701,10 @@ class TrackrApp(tk.Tk):
         self._setup_chart()
         self._set_buttons()
 
+        self._sync_age()
         for v in (self.v_age, self.v_rest, self.v_max):
             v.trace_add("write", lambda *_: self._apply_athlete(preview=True))
+        self.v_birth.trace_add("write", lambda *_: self._sync_age())
         self.v_minutes.trace_add("write", lambda *_: self._on_minutes_changed())
         self.v_source.trace_add("write", lambda *_: self._on_source_changed())
         self._on_source_changed()
@@ -1872,13 +1896,15 @@ class TrackrApp(tk.Tk):
 
         f = self._section(left, "Athlete")
         self.lockable.append(self._row(f, 0, "Name", ttk.Entry(f, textvariable=self.v_name, width=16)))
-        for r, (lbl, var, lo, hi) in enumerate((("Age", self.v_age, 10, 100),
-                                                 ("Resting HR", self.v_rest, 30, 120)), start=1):
-            sp = ttk.Spinbox(f, from_=lo, to=hi, textvariable=var, width=8)
-            self.lockable.append(self._row(f, r, lbl, sp))
-        self.lockable.append(self._row(f, 3, "Max HR (blank=auto)", ttk.Entry(f, textvariable=self.v_max, width=8)))
-        self.lockable.append(self._row(f, 4, "Weight (kg)", ttk.Entry(f, textvariable=self.v_weight, width=8)))
-        self.lockable.append(self._row(f, 5, "Sex", ttk.Combobox(f, textvariable=self.v_sex,
+        self.lockable.append(self._row(f, 1, "Birth date (YYYY-MM-DD)",
+                                       ttk.Entry(f, textvariable=self.v_birth, width=12)))
+        self.age_sp = ttk.Spinbox(f, from_=10, to=100, textvariable=self.v_age, width=8)
+        self.lockable.append(self._row(f, 2, "Age", self.age_sp))
+        sp = ttk.Spinbox(f, from_=30, to=120, textvariable=self.v_rest, width=8)
+        self.lockable.append(self._row(f, 3, "Resting HR", sp))
+        self.lockable.append(self._row(f, 4, "Max HR (blank=auto)", ttk.Entry(f, textvariable=self.v_max, width=8)))
+        self.lockable.append(self._row(f, 5, "Weight (kg)", ttk.Entry(f, textvariable=self.v_weight, width=8)))
+        self.lockable.append(self._row(f, 6, "Sex", ttk.Combobox(f, textvariable=self.v_sex,
                                                                  values=["Male", "Female"],
                                                                  state="readonly", width=8)))
 
@@ -2026,6 +2052,22 @@ class TrackrApp(tk.Tk):
                 self._setup_chart()
         return True
 
+    def _birth_card(self) -> tuple[str, str]:
+        b = parse_birth(self.v_birth.get())
+        if b:
+            return "BIRTHDAY", f"{b.day} {b.strftime('%b %Y')}"
+        return "AGE", self.v_age.get() or "—"
+
+    def _sync_age(self) -> None:
+        """With a valid birth date, age follows from it (and cannot be typed); otherwise Age is editable."""
+        b = parse_birth(self.v_birth.get())
+        if b and 10 <= age_on(b) <= 100:
+            if self.v_age.get() != str(age_on(b)):
+                self.v_age.set(str(age_on(b)))
+            self.age_sp.config(state="disabled")
+        elif self.state == "idle":
+            self.age_sp.config(state="normal")
+
     def _lock_settings(self, locked: bool) -> None:
         for w in self.lockable:
             if isinstance(w, ttk.Combobox) and w is not self.dev_cb:
@@ -2034,6 +2076,7 @@ class TrackrApp(tk.Tk):
                 w.config(state="disabled" if locked else "normal")
         self.scan_btn.config(state="disabled" if locked else "normal")
         if not locked:
+            self._sync_age()
             self._on_source_changed()
 
     def _on_source_changed(self) -> None:
@@ -2488,7 +2531,7 @@ class TrackrApp(tk.Tk):
         cols = [0.0, 0.31, 0.43, 0.555, 0.695]
         widths = [0.30, 0.11, 0.115, 0.13, 0.305]
         rows = [
-            [("NAME", name), ("AGE", self.v_age.get() or "—"), ("SEX", sex), ("WEIGHT", weight),
+            [("NAME", name), self._birth_card(), ("SEX", sex), ("WEIGHT", weight),
              ("DATE / TIME", when)],
             [("DURATION", fmt_time(self.accum)), ("AVG HR", f"{a.avg_hr:.0f} bpm"),
              ("PEAK HR", f"{a.peak_hr:.0f} bpm"), ("LOAD (TRIMP)", f"{a.trimp:.1f}"),
@@ -2572,6 +2615,11 @@ class TrackrApp(tk.Tk):
                                  "ANT+ ID 0-65535, HR alert 60-250 bpm (or blank), "
                                  "training time 1-600 min.")
             return
+        birth_text = self.v_birth.get().strip()
+        if birth_text and parse_birth(birth_text) is None:
+            messagebox.showerror("Save Config", "Birth date must be a real date as YYYY-MM-DD "
+                                 "(for example 1964-09-22), or leave it blank.")
+            return
         dev = self.v_device.get().strip()
         cfg = {
             "name": self.v_name.get().strip(),
@@ -2580,6 +2628,7 @@ class TrackrApp(tk.Tk):
             "device_address": self.scan_map.get(dev, dev),
             "ant_id": ant_id,
             "age": self._int(self.v_age, 30, 10, 100),
+            "birth_date": parse_birth(birth_text).isoformat() if birth_text else "",
             "rest_hr": self._int(self.v_rest, 60, 30, 120),
             "max_hr": self._int(self.v_max, None, 120, 230),
             "weight": float(self.v_weight.get() or 70),
@@ -3467,6 +3516,7 @@ def main() -> None:
     ap.add_argument("--minutes", type=float,
                     help="training time / chart display period in minutes (default 50)")
     ap.add_argument("--age", type=int)
+    ap.add_argument("--birth-date", help="birth date as YYYY-MM-DD (age is calculated from it)")
     ap.add_argument("--rest-hr", type=int)
     ap.add_argument("--max-hr", type=int, help="override estimated max HR")
     ap.add_argument("--weight", type=float, help="kg")
