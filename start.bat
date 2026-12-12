@@ -7,7 +7,7 @@ setlocal
 title TRACKR - update training database
 
 rem Folder with trackr_db.py, trackr_sessions and the "env" virtual environment
-set "APP_DIR=D:\hr_training"
+set "APP_DIR=D:\hr_training_app"
 set "PY=%APP_DIR%\env\Scripts\python.exe"
 
 cd /d "%APP_DIR%" 2>nul || (
