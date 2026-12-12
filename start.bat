@@ -20,7 +20,7 @@ if not exist "%PY%" (
 )
 
 echo === Starting Training ===
-"%PY%" trackr_hr.py 
+"%PY%" trackr_app.py 
 
 :end
 echo.
